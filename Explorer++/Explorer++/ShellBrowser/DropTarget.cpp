@@ -38,12 +38,10 @@ int ShellBrowserImpl::GetDropTargetItem(const POINT &pt)
 
 	auto &item = GetItemByIndex(index);
 
-	// Folders always act as drop targets. If a folder can't actually accept a drop, the drop should
-	// be marked as blocked. On the other hand, a file may accept a drop (e.g. it may be possible to
-	// drop an item on an executable). But if the file can't accept the drop, then the drop target
-	// should revert to the parent.
-	if (WI_IsFlagClear(item.wfd.dwFileAttributes, FILE_ATTRIBUTE_DIRECTORY)
-		&& !GetDropTargetForPidl(item.pidlComplete.Raw()))
+	// Folders accept the drop. A file does not: the drop falls through to the parent folder and is
+	// performed with SHFileOperation. Asking the shell whether a file can accept a drop is blocked
+	// in restricted sessions.
+	if (WI_IsFlagClear(item.wfd.dwFileAttributes, FILE_ATTRIBUTE_DIRECTORY))
 	{
 		return -1;
 	}

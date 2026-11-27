@@ -42,6 +42,8 @@ HRESULT CopyFiles(HWND hwnd, IShellItem *destinationFolder, std::vector<PCIDLIST
 
 HRESULT CreateNewFolder(IShellItem *destinationFolder, const std::wstring &newFolderName,
 	IFileOperationProgressSink *progressSink);
+HRESULT RunShellFileOperation(HWND owner, UINT operation, const std::vector<std::wstring> &sources,
+	const std::wstring *destination, FILEOP_FLAGS flags);
 
 TCHAR *BuildFilenameList(const std::list<std::wstring> &FilenameList);
 

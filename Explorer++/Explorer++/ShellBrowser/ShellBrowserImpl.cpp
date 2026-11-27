@@ -1120,12 +1120,9 @@ void ShellBrowserImpl::Paste()
 
 void ShellBrowserImpl::PasteShortcut()
 {
-	auto serviceProvider = winrt::make_self<ServiceProvider>();
-	serviceProvider->RegisterService(IID_IFolderView,
-		winrt::make<FolderView>(m_weakPtrFactory.GetWeakPtr()));
-
-	ExecuteActionFromContextMenu(m_directoryState.pidlDirectory.Raw(), {}, m_listView, L"pastelink",
-		0, serviceProvider.get());
+	auto pastedItems = ClipboardOperations::PasteShortcuts(m_clipboardStore,
+		m_directoryState.pidlDirectory.Raw());
+	SelectPastedItems(pastedItems);
 }
 
 void ShellBrowserImpl::PasteHardLinks()

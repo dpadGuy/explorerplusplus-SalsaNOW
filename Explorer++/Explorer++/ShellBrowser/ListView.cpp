@@ -9,7 +9,9 @@
 #include "ColorRuleModel.h"
 #include "ColumnHelper.h"
 #include "Config.h"
+#include "DarkModeManager.h"
 #include "FolderView.h"
+#include "ThemeManager.h"
 #include "IconFetcher.h"
 #include "ItemData.h"
 #include "LabelEditHandler.h"
@@ -1619,7 +1621,33 @@ LRESULT ShellBrowserImpl::OnListViewCustomDraw(NMLVCUSTOMDRAW *listViewCustomDra
 		return CDRF_NOTIFYITEMDRAW;
 
 	case CDDS_ITEMPREPAINT:
+	case CDDS_ITEMPREPAINT | CDDS_SUBITEM:
 	{
+		bool selected = ListView_GetItemState(m_listView,
+							static_cast<int>(listViewCustomDraw->nmcd.dwItemSpec), LVIS_SELECTED)
+			!= 0;
+
+		// Light theme keeps the system blue selection bar. Dark theme uses a dark bar and white text.
+		if (m_appServices->GetDarkModeManager()->IsDarkModeEnabled() && selected)
+		{
+			const auto *colors = m_appServices->GetThemeManager()->GetDarkModeColorProvider();
+			listViewCustomDraw->clrText = colors->GetTextColor();
+			listViewCustomDraw->clrTextBk = colors->GetSelectedItemBackgroundColor();
+			listViewCustomDraw->nmcd.uItemState &= ~CDIS_SELECTED;
+
+			if (listViewCustomDraw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT)
+			{
+				return CDRF_NEWFONT | CDRF_NOTIFYSUBITEMDRAW;
+			}
+
+			return CDRF_NEWFONT;
+		}
+
+		if (listViewCustomDraw->nmcd.dwDrawStage != CDDS_ITEMPREPAINT)
+		{
+			return CDRF_DODEFAULT;
+		}
+
 		const auto &itemInfo =
 			GetItemByIndex(static_cast<int>(listViewCustomDraw->nmcd.dwItemSpec));
 

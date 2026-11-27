@@ -1590,9 +1590,7 @@ void ShellTreeView::Paste()
 
 void ShellTreeView::PasteShortcut()
 {
-	auto *selectedNode = GetNodeFromTreeViewItem(TreeView_GetSelection(m_hTreeView));
-	ExecuteActionFromContextMenu(selectedNode->GetFullPidl().get(), {}, m_hTreeView, L"pastelink",
-		0, nullptr);
+	ClipboardOperations::PasteShortcuts(m_clipboardStore, GetSelectedNodePidl().get());
 }
 
 void ShellTreeView::PasteHardLinks()

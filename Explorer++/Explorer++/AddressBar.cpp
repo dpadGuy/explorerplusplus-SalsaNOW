@@ -18,6 +18,195 @@
 #include "../Helper/Helper.h"
 #include "../Helper/ShellHelper.h"
 #include <glog/logging.h>
+#include <vector>
+
+namespace
+{
+
+bool LooksLikePath(const std::wstring &text)
+{
+	if (text.find(L'\\') != std::wstring::npos || text.find(L'/') != std::wstring::npos)
+	{
+		return true;
+	}
+
+	if (text.size() >= 2 && text[1] == L':' && iswalpha(text[0]))
+	{
+		return true;
+	}
+
+	if (text.starts_with(L"::"))
+	{
+		return true;
+	}
+
+	PARSEDURL parsedUrl = {};
+	parsedUrl.cbSize = sizeof(parsedUrl);
+
+	if (SUCCEEDED(ParseURL(text.c_str(), &parsedUrl)))
+	{
+		return parsedUrl.nScheme == URL_SCHEME_SHELL || parsedUrl.nScheme == URL_SCHEME_FILE
+			|| parsedUrl.nScheme == URL_SCHEME_SEARCH_MS || parsedUrl.nScheme == URL_SCHEME_FTP;
+	}
+
+	return false;
+}
+
+std::wstring TrimSpaces(std::wstring text)
+{
+	boost::algorithm::trim_if(text,
+		[](wchar_t character)
+		{
+			return character == L' ';
+		});
+	return text;
+}
+
+std::wstring GetExecutableDirectory()
+{
+	wchar_t modulePath[MAX_PATH];
+	DWORD length = GetModuleFileName(nullptr, modulePath, static_cast<DWORD>(std::size(modulePath)));
+
+	if (length == 0 || length >= std::size(modulePath))
+	{
+		return L".";
+	}
+
+	PathRemoveFileSpec(modulePath);
+	return modulePath;
+}
+
+std::wstring GetCommandWorkingDirectory(const std::wstring &currentDirectory)
+{
+	if (!currentDirectory.empty() && PathIsDirectory(currentDirectory.c_str()))
+	{
+		return currentDirectory;
+	}
+
+	return GetExecutableDirectory();
+}
+
+// cmd.exe inherits hidden per-drive variables such as "=C:=C:\Windows\System32" from this GUI
+// process and then switches to that folder, ignoring the working directory passed to
+// CreateProcess. Replace the variable for the target drive before starting the command.
+std::vector<wchar_t> BuildEnvironmentForDirectory(const std::wstring &workingDirectory)
+{
+	wchar_t *existing = GetEnvironmentStrings();
+
+	if (existing == nullptr)
+	{
+		return {};
+	}
+
+	std::wstring driveVariable;
+
+	if (workingDirectory.size() >= 2 && workingDirectory[1] == L':')
+	{
+		driveVariable = L"=" + std::wstring(1, towupper(workingDirectory[0])) + L":";
+	}
+
+	std::vector<wchar_t> block;
+
+	for (const wchar_t *entry = existing; *entry != L'\0'; entry += wcslen(entry) + 1)
+	{
+		std::wstring_view entryView(entry);
+		bool replaceDriveDirectory = !driveVariable.empty()
+			&& entryView.starts_with(driveVariable)
+			&& entryView.size() > driveVariable.size()
+			&& entryView[driveVariable.size()] == L'=';
+
+		if (replaceDriveDirectory)
+		{
+			continue;
+		}
+
+		block.insert(block.end(), entry, entry + wcslen(entry) + 1);
+	}
+
+	FreeEnvironmentStrings(existing);
+
+	if (!driveVariable.empty())
+	{
+		std::wstring assignment = driveVariable + L"=" + workingDirectory;
+		block.insert(block.end(), assignment.begin(), assignment.end());
+		block.push_back(L'\0');
+	}
+
+	block.push_back(L'\0');
+	return block;
+}
+
+bool StartProcess(std::wstring commandLine, const std::wstring &workingDirectory)
+{
+	std::vector<wchar_t> mutableCommand(commandLine.begin(), commandLine.end());
+	mutableCommand.push_back(L'\0');
+
+	auto environment = BuildEnvironmentForDirectory(workingDirectory);
+
+	STARTUPINFO startupInfo = {};
+	startupInfo.cb = sizeof(startupInfo);
+	PROCESS_INFORMATION processInfo = {};
+
+	DWORD creationFlags = CREATE_NEW_CONSOLE;
+
+	if (!environment.empty())
+	{
+		creationFlags |= CREATE_UNICODE_ENVIRONMENT;
+	}
+
+	BOOL created = CreateProcess(nullptr, mutableCommand.data(), nullptr, nullptr, FALSE,
+		creationFlags, environment.empty() ? nullptr : environment.data(), workingDirectory.c_str(),
+		&startupInfo, &processInfo);
+
+	if (!created)
+	{
+		return false;
+	}
+
+	CloseHandle(processInfo.hThread);
+	CloseHandle(processInfo.hProcess);
+	return true;
+}
+
+bool IsInteractiveCmd(const std::wstring &command)
+{
+	return CompareStringOrdinal(command.c_str(), -1, L"cmd", -1, TRUE) == CSTR_EQUAL
+		|| CompareStringOrdinal(command.c_str(), -1, L"cmd.exe", -1, TRUE) == CSTR_EQUAL;
+}
+
+bool StartInteractiveCmd(const std::wstring &workingDirectory)
+{
+	// This is how File Explorer opens a command prompt from the address bar: a normal cmd.exe
+	// window titled "Command Prompt", with the version banner, started in the current folder.
+	SHELLEXECUTEINFO executeInfo = {};
+	executeInfo.cbSize = sizeof(executeInfo);
+	executeInfo.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+	executeInfo.lpFile = L"cmd.exe";
+	executeInfo.lpDirectory = workingDirectory.c_str();
+	executeInfo.nShow = SW_SHOWNORMAL;
+	return ShellExecuteEx(&executeInfo);
+}
+
+bool ExecuteCommandInDirectory(const std::wstring &command, const std::wstring &workingDirectory)
+{
+	if (IsInteractiveCmd(command))
+	{
+		return StartInteractiveCmd(workingDirectory);
+	}
+
+	// A normal program (for example "notepad" or "git status") starts directly, so a console
+	// window is only created when the program itself is a console program.
+	if (StartProcess(command, workingDirectory))
+	{
+		return true;
+	}
+
+	// Built-in commands such as dir and echo are handled by cmd.
+	return StartProcess(L"cmd.exe /d /c cd /d \"" + workingDirectory + L"\" && " + command,
+		workingDirectory);
+}
+
+}
 
 AddressBar::AddressBar(AddressBarView *view, BrowserWindow *browser, TabEvents *tabEvents,
 	ShellBrowserEvents *shellBrowserEvents, NavigationEvents *navigationEvents,
@@ -73,7 +262,12 @@ bool AddressBar::OnKeyPressed(UINT key)
 
 void AddressBar::OnEnterPressed()
 {
-	std::wstring path = m_view->GetText();
+	std::wstring path = TrimSpaces(m_view->GetText());
+
+	if (path.empty())
+	{
+		return;
+	}
 
 	const auto *shellBrowser = m_browser->GetActiveShellBrowser();
 	std::wstring currentDirectory = shellBrowser->GetDirectoryPath();
@@ -92,6 +286,30 @@ void AddressBar::OnEnterPressed()
 	// expected.
 	auto absolutePath = TransformUserEnteredPathToAbsolutePathAndNormalize(path, currentDirectory,
 		EnvVarsExpansion::Expand);
+
+	std::wstring expandedPath = path;
+
+	if (auto expanded = ExpandEnvironmentStringsWrapper(path))
+	{
+		expandedPath = TrimSpaces(*expanded);
+	}
+
+	bool enteredTextIsPath = LooksLikePath(expandedPath);
+	bool resolvedPathExists = absolutePath && PathFileExists(absolutePath->c_str());
+
+	if (!enteredTextIsPath && !resolvedPathExists)
+	{
+		std::wstring workingDirectory = GetCommandWorkingDirectory(currentDirectory);
+
+		if (!ExecuteCommandInDirectory(expandedPath, workingDirectory))
+		{
+			return;
+		}
+
+		m_view->RevertText();
+		m_browser->FocusActiveTab();
+		return;
+	}
 
 	if (!absolutePath)
 	{

@@ -38,7 +38,9 @@ struct Config
 {
 	LANGID language = LanguageHelper::DEFAULT_LANGUAGE;
 	IconSet iconSet = IconSet::Color;
-	ValueWrapper<Theme> theme = Theme::Light;
+	// Follow the Windows app theme. SalsaNOW writes AppsUseLightTheme and broadcasts
+	// ImmersiveColorSet, which this setting picks up.
+	ValueWrapper<Theme> theme = Theme::System;
 	std::wstring defaultTabDirectory = GetComputerFolderPath();
 	const std::wstring defaultTabDirectoryStatic = GetComputerFolderPath();
 	ChangeNotifyMode changeNotifyMode = ChangeNotifyMode::Shell;

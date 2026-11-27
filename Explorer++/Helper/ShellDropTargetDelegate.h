@@ -9,6 +9,8 @@
 #include <wil/com.h>
 #include <shtypes.h>
 #include <optional>
+#include <string>
+#include <vector>
 
 template <typename DropTargetItemIdentifierType>
 class ShellDropTargetDelegate : public DropTargetDelegate
@@ -63,4 +65,5 @@ private:
 	DropType m_dropType;
 	DWORD m_previousKeyState;
 	std::optional<DropTargetInfo> m_previousTargetInfo;
+	std::optional<std::vector<std::wstring>> m_draggedFilesystemPaths;
 };

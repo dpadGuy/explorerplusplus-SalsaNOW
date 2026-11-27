@@ -4,6 +4,7 @@
 
 #include "stdafx.h"
 #include "CustomDropHelper.h"
+#include "DirectoryOperationsHelper.h"
 #include "../Helper/Clipboard.h"
 #include "../Helper/ClipboardHelper.h"
 #include "../Helper/ClipboardStore.h"
@@ -114,6 +115,13 @@ bool CanPasteInDirectory(ClipboardStore *clipboardStore, PCIDLIST_ABSOLUTE pidl,
 	if (!dataAvailable)
 	{
 		return false;
+	}
+
+	// Text and images are written straight into a filesystem folder. That does not need the shell
+	// drop target, which restricted sessions block.
+	if (IsFilesystemFolder(pidl))
+	{
+		return true;
 	}
 
 	// The data extracted from an existing IDataObject instance will always be represented in the

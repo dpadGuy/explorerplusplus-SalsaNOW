@@ -4,6 +4,7 @@
 
 #include "stdafx.h"
 #include "DragDropHelper.h"
+#include "DataObjectImpl.h"
 #include "DataObjectWrapper.h"
 #include "Helper.h"
 #include "WinRTBaseWrapper.h"
@@ -56,17 +57,83 @@ HRESULT ClearDropDescription(IDataObject *dataObject)
 	return SetDropDescription(dataObject, DROPIMAGE_INVALID, L"", L"");
 }
 
+HRESULT CreateHDropDataObject(const std::vector<std::wstring> &paths, IDataObject **dataObjectOut)
+{
+	auto global = WriteHDropDataToGlobal(paths);
+
+	if (!global)
+	{
+		return E_FAIL;
+	}
+
+	auto dataObjectImpl = winrt::make_self<DataObjectImpl>();
+
+	FORMATETC format = { CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+	auto storage = GetStgMediumForGlobal(std::move(global));
+	RETURN_IF_FAILED(MoveStorageToObject(dataObjectImpl.get(), &format, std::move(storage)));
+
+	// 1.4.0 marked the object as async so a drop target can transfer the files without blocking
+	// this process.
+	dataObjectImpl->SetAsyncMode(VARIANT_TRUE);
+
+	return dataObjectImpl->QueryInterface(IID_PPV_ARGS(dataObjectOut));
+}
+
 HRESULT StartDragForShellItems(const std::vector<PCIDLIST_ABSOLUTE> &items,
 	std::optional<DWORD> preferredDropEffect)
 {
+	std::vector<std::wstring> filesystemPaths;
+	bool allItemsAreFilesystem = true;
+
+	for (const auto &item : items)
+	{
+		wil::unique_cotaskmem_string path;
+		HRESULT hr = SHGetNameFromIDList(item, SIGDN_FILESYSPATH, &path);
+
+		if (FAILED(hr))
+		{
+			allItemsAreFilesystem = false;
+			break;
+		}
+
+		filesystemPaths.emplace_back(path.get());
+	}
+
+	// Asking the shell for item attributes can fail where shell file operations are blocked. File
+	// items can still be copied, moved, and linked.
+	DWORD allowedEffects = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+
 	wil::com_ptr_nothrow<IShellItemArray> shellItemArray;
-	RETURN_IF_FAILED(SHCreateShellItemArrayFromIDLists(static_cast<UINT>(items.size()),
-		items.data(), &shellItemArray));
+	HRESULT hr = SHCreateShellItemArrayFromIDLists(static_cast<UINT>(items.size()), items.data(),
+		&shellItemArray);
 
-	SFGAOF attributes = SFGAO_CANCOPY | SFGAO_CANMOVE | SFGAO_CANLINK;
-	RETURN_IF_FAILED(shellItemArray->GetAttributes(SIATTRIBFLAGS_AND, attributes, &attributes));
+	if (SUCCEEDED(hr))
+	{
+		SFGAOF attributes = SFGAO_CANCOPY | SFGAO_CANMOVE | SFGAO_CANLINK;
+		hr = shellItemArray->GetAttributes(SIATTRIBFLAGS_AND, attributes, &attributes);
 
-	if (WI_AreAllFlagsClear(attributes, SFGAO_CANCOPY | SFGAO_CANMOVE | SFGAO_CANLINK))
+		if (SUCCEEDED(hr))
+		{
+			allowedEffects = 0;
+
+			if (WI_IsFlagSet(attributes, SFGAO_CANCOPY))
+			{
+				WI_SetFlag(allowedEffects, DROPEFFECT_COPY);
+			}
+
+			if (WI_IsFlagSet(attributes, SFGAO_CANMOVE))
+			{
+				WI_SetFlag(allowedEffects, DROPEFFECT_MOVE);
+			}
+
+			if (WI_IsFlagSet(attributes, SFGAO_CANLINK))
+			{
+				WI_SetFlag(allowedEffects, DROPEFFECT_LINK);
+			}
+		}
+	}
+
+	if (WI_AreAllFlagsClear(allowedEffects, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK))
 	{
 		// The root desktop folder is at least one item that can't be copied/moved/linked. In a
 		// situation like that, it's not possible to start a drag at all.
@@ -74,23 +141,14 @@ HRESULT StartDragForShellItems(const std::vector<PCIDLIST_ABSOLUTE> &items,
 	}
 
 	wil::com_ptr_nothrow<IDataObject> dataObject;
-	RETURN_IF_FAILED(CreateDataObjectForShellTransfer(items, &dataObject));
 
-	DWORD allowedEffects = 0;
-
-	if (WI_IsFlagSet(attributes, SFGAO_CANCOPY))
+	if (allItemsAreFilesystem)
 	{
-		WI_SetFlag(allowedEffects, DROPEFFECT_COPY);
+		RETURN_IF_FAILED(CreateHDropDataObject(filesystemPaths, &dataObject));
 	}
-
-	if (WI_IsFlagSet(attributes, SFGAO_CANMOVE))
+	else
 	{
-		WI_SetFlag(allowedEffects, DROPEFFECT_MOVE);
-	}
-
-	if (WI_IsFlagSet(attributes, SFGAO_CANLINK))
-	{
-		WI_SetFlag(allowedEffects, DROPEFFECT_LINK);
+		RETURN_IF_FAILED(CreateDataObjectForShellTransfer(items, &dataObject));
 	}
 
 	if (preferredDropEffect && WI_AreAllFlagsSet(allowedEffects, *preferredDropEffect))

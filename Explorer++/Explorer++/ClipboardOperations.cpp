@@ -16,7 +16,11 @@
 #include "../Helper/ClipboardStore.h"
 #include "../Helper/DataExchangeHelper.h"
 #include "../Helper/DataObjectImpl.h"
+#include "../Helper/DragDropHelper.h"
+#include "../Helper/FileOperations.h"
 #include "../Helper/ShellHelper.h"
+#include "../Helper/WilExtraTypes.h"
+#include <list>
 
 using namespace std::chrono_literals;
 
@@ -112,6 +116,210 @@ std::wstring GenerateTimestampForFilename()
 		time.wHour, time.wMinute, time.wSecond);
 }
 
+// SHFileOperation fills this in when FOF_WANTMAPPINGHANDLE is set. The structure is not part of
+// the public SDK; version 1.4.0 used it to find files that were renamed during paste.
+struct ShellFileOperationMappings
+{
+	UINT numberOfMappings;
+	SHNAMEMAPPING *mappings;
+};
+
+void SelectPastedFiles(ServiceProvider *serviceProvider, const PidlAbsolute &destination,
+	const std::vector<std::wstring> &sourcePaths, const ShellFileOperationMappings *mappings)
+{
+	if (!serviceProvider)
+	{
+		return;
+	}
+
+	wil::com_ptr_nothrow<IFolderView> folderView;
+	HRESULT hr = serviceProvider->QueryService(IID_IFolderView, IID_PPV_ARGS(&folderView));
+
+	if (FAILED(hr))
+	{
+		return;
+	}
+
+	std::vector<std::wstring> pastedNames;
+
+	for (const auto &path : sourcePaths)
+	{
+		pastedNames.push_back(std::filesystem::path(path).filename().wstring());
+	}
+
+	if (mappings != nullptr && mappings->mappings != nullptr)
+	{
+		for (UINT i = 0; i < mappings->numberOfMappings; i++)
+		{
+			if (mappings->mappings[i].pszOldPath == nullptr
+				|| mappings->mappings[i].pszNewPath == nullptr)
+			{
+				continue;
+			}
+
+			auto oldName =
+				std::filesystem::path(mappings->mappings[i].pszOldPath).filename().wstring();
+			auto newName =
+				std::filesystem::path(mappings->mappings[i].pszNewPath).filename().wstring();
+
+			for (auto &name : pastedNames)
+			{
+				if (lstrcmpi(name.c_str(), oldName.c_str()) == 0)
+				{
+					name = std::move(newName);
+					break;
+				}
+			}
+		}
+	}
+
+	wil::com_ptr_nothrow<IShellFolder> shellFolder;
+	hr = SHBindToObject(nullptr, destination.Raw(), nullptr, IID_PPV_ARGS(&shellFolder));
+
+	if (FAILED(hr))
+	{
+		return;
+	}
+
+	std::vector<unique_pidl_relative> children;
+	std::vector<PCUITEMID_CHILD> childPointers;
+	children.reserve(pastedNames.size());
+
+	for (const auto &name : pastedNames)
+	{
+		auto writableName = name;
+		unique_pidl_relative child;
+		hr = shellFolder->ParseDisplayName(nullptr, nullptr, writableName.data(), nullptr,
+			wil::out_param(child), nullptr);
+
+		if (FAILED(hr))
+		{
+			continue;
+		}
+
+		childPointers.push_back(reinterpret_cast<PCUITEMID_CHILD>(child.get()));
+		children.push_back(std::move(child));
+	}
+
+	if (childPointers.empty())
+	{
+		return;
+	}
+
+	folderView->SelectAndPositionItems(static_cast<UINT>(childPointers.size()),
+		childPointers.data(), nullptr, SVSI_SELECT);
+}
+
+// Returns true when this function owns the paste, including when the user cancels it. A false
+// return leaves the newer shell paste path in place for virtual folders and non-file data.
+bool PasteFileSystemItems(ClipboardStore *clipboardStore, IDataObject *clipboardObject,
+	const PidlAbsolute &destination, HWND owner, ServiceProvider *serviceProvider)
+{
+	if (!IsFilesystemFolder(destination.Raw()))
+	{
+		return false;
+	}
+
+	wil::unique_cotaskmem_string destinationPath;
+	HRESULT hr = SHGetNameFromIDList(destination.Raw(), SIGDN_FILESYSPATH, &destinationPath);
+
+	if (FAILED(hr))
+	{
+		return false;
+	}
+
+	FORMATETC format = { CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+	wil::unique_stg_medium storage;
+	hr = clipboardObject->GetData(&format, &storage);
+
+	if (FAILED(hr))
+	{
+		return false;
+	}
+
+	auto paths = ReadHDropDataFromGlobal(storage.hGlobal);
+
+	if (!paths)
+	{
+		return false;
+	}
+
+	DWORD preferredEffect = DROPEFFECT_NONE;
+	bool hasPreferredEffect = SUCCEEDED(GetPreferredDropEffect(clipboardObject, preferredEffect))
+		&& preferredEffect != DROPEFFECT_NONE;
+	bool move = hasPreferredEffect && WI_IsFlagSet(preferredEffect, DROPEFFECT_MOVE);
+
+	// A link-only clipboard (paste shortcut) is still handled by the shell.
+	if (hasPreferredEffect && !move && WI_IsFlagClear(preferredEffect, DROPEFFECT_COPY))
+	{
+		return false;
+	}
+
+	bool renameOnCollision = false;
+
+	for (const auto &path : *paths)
+	{
+		auto parent = std::filesystem::path(path).parent_path().wstring();
+
+		if (lstrcmpi(parent.c_str(), destinationPath.get()) == 0)
+		{
+			renameOnCollision = true;
+			break;
+		}
+	}
+
+	std::list<std::wstring> pathList(paths->begin(), paths->end());
+	std::unique_ptr<TCHAR, decltype(&free)> sourcePaths(FileOperations::BuildFilenameList(pathList),
+		&free);
+
+	if (!sourcePaths)
+	{
+		return false;
+	}
+
+	std::vector<wchar_t> destinationBuffer(destinationPath.get(),
+		destinationPath.get() + lstrlen(destinationPath.get()));
+	destinationBuffer.push_back(L'\0');
+	destinationBuffer.push_back(L'\0');
+
+	// This is the version 1.4.0 paste path. Newer builds invoke the shell "paste" verb, which uses
+	// IFileOperation. GeForce Now blocks that class by policy, so the copy never starts.
+	SHFILEOPSTRUCT fileOp = {};
+	fileOp.hwnd = owner;
+	fileOp.wFunc = move ? FO_MOVE : FO_COPY;
+	fileOp.pFrom = sourcePaths.get();
+	fileOp.pTo = destinationBuffer.data();
+	fileOp.fFlags = FOF_ALLOWUNDO | FOF_WANTMAPPINGHANDLE;
+
+	if (renameOnCollision)
+	{
+		fileOp.fFlags |= FOF_RENAMEONCOLLISION;
+	}
+
+	int result = SHFileOperation(&fileOp);
+	bool cancelled = fileOp.fAnyOperationsAborted;
+	bool succeeded = result == 0 && !cancelled;
+
+	if (succeeded)
+	{
+		SelectPastedFiles(serviceProvider, destination, *paths,
+			reinterpret_cast<ShellFileOperationMappings *>(fileOp.hNameMappings));
+
+		if (move)
+		{
+			Clipboard clipboard(clipboardStore);
+			clipboard.Clear();
+		}
+	}
+
+	if (fileOp.hNameMappings != nullptr)
+	{
+		SHFreeNameMappings(fileOp.hNameMappings);
+	}
+
+	return succeeded || cancelled;
+}
+
 }
 
 namespace ClipboardOperations
@@ -129,6 +337,12 @@ void Paste(ClipboardStore *clipboardStore, const PidlAbsolute &destination,
 	auto clipboardObject = clipboardStore->GetDataObject();
 
 	if (!clipboardObject)
+	{
+		return;
+	}
+
+	if (PasteFileSystemItems(clipboardStore, clipboardObject.get(), destination,
+			getWindowCallback(), serviceProvider))
 	{
 		return;
 	}
@@ -183,9 +397,30 @@ concurrencpp::null_result PasteCustomData(ClipboardStore *clipboardStore, PidlAb
 
 	auto filename = std::format(L"{} ({}).{}", basename, GenerateTimestampForFilename(), extension);
 
+	wil::unique_cotaskmem_string destinationPath;
+	HRESULT hr = SHGetNameFromIDList(destination.Raw(), SIGDN_FILESYSPATH, &destinationPath);
+
+	if (SUCCEEDED(hr))
+	{
+		auto outputPath = std::filesystem::path(destinationPath.get()) / filename;
+		HANDLE file = CreateFile(outputPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+			FILE_ATTRIBUTE_NORMAL, nullptr);
+
+		if (file != INVALID_HANDLE_VALUE)
+		{
+			DWORD written = 0;
+			WriteFile(file, fileContents->contents.data(),
+				static_cast<DWORD>(fileContents->contents.size()), &written, nullptr);
+			CloseHandle(file);
+
+			SelectPastedFiles(serviceProvider.get(), destination, { outputPath.wstring() }, nullptr);
+			co_return;
+		}
+	}
+
 	std::vector<VirtualFile> virtualFiles;
 	virtualFiles.emplace_back(std::move(filename), std::move(fileContents->contents));
-	HRESULT hr = WriteVirtualFilesToDataObject(customDataObject.get(), virtualFiles);
+	hr = WriteVirtualFilesToDataObject(customDataObject.get(), virtualFiles);
 
 	if (FAILED(hr))
 	{
@@ -214,6 +449,54 @@ PastedItems PasteHardLinks(ClipboardStore *clipboardStore, PCIDLIST_ABSOLUTE des
 	}
 
 	return PasteLinksOfType(clipboardStore, destinationPath.get(), LinkType::HardLink);
+}
+
+PastedItems PasteShortcuts(ClipboardStore *clipboardStore, PCIDLIST_ABSOLUTE destination)
+{
+	wil::unique_cotaskmem_string destinationPath;
+	HRESULT hr = SHGetNameFromIDList(destination, SIGDN_FILESYSPATH, &destinationPath);
+
+	if (FAILED(hr))
+	{
+		return {};
+	}
+
+	Clipboard clipboard(clipboardStore);
+	auto paths = clipboard.ReadHDropData();
+
+	if (!paths)
+	{
+		return {};
+	}
+
+	PastedItems pastedItems;
+	std::filesystem::path destinationDirectory(destinationPath.get());
+
+	for (const auto &path : *paths)
+	{
+		auto linkPath = destinationDirectory
+			/ std::filesystem::path(path).filename().replace_extension(L".lnk");
+		int suffix = 2;
+
+		while (std::filesystem::exists(linkPath) && suffix < 10000)
+		{
+			auto name = std::filesystem::path(path).stem().wstring();
+			linkPath = destinationDirectory / (name + L" (" + std::to_wstring(suffix) + L").lnk");
+			suffix++;
+		}
+
+		hr = FileOperations::CreateLinkToFile(path, linkPath.wstring(), L"");
+		std::error_code error;
+
+		if (FAILED(hr))
+		{
+			error = std::error_code(HRESULT_CODE(hr), std::system_category());
+		}
+
+		pastedItems.emplace_back(linkPath.wstring(), error);
+	}
+
+	return pastedItems;
 }
 
 PastedItems PasteSymLinks(ClipboardStore *clipboardStore, PCIDLIST_ABSOLUTE destination)

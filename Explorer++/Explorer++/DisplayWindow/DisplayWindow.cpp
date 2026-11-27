@@ -23,6 +23,7 @@
 #include "AppServices.h"
 #include "BrowserWindow.h"
 #include "Config.h"
+#include "DarkModeManager.h"
 #include "DisplayWindowContextMenu.h"
 #include "IconFetcher.h"
 #include "MainResource.h"
@@ -68,6 +69,7 @@ DisplayWindow::DisplayWindow(HWND parent, Mode mode, BrowserWindow *browser,
 	m_hwnd(CreateDisplayWindow(parent)),
 	m_mode(mode),
 	m_browser(browser),
+	m_darkModeManager(appServices->GetDarkModeManager()),
 	m_iconFetcher(appServices->GetIconFetcher()),
 	m_config(config),
 	m_acceleratorManager(appServices->GetAcceleratorManager()),
@@ -98,6 +100,11 @@ DisplayWindow::DisplayWindow(HWND parent, Mode mode, BrowserWindow *browser,
 		std::bind(&DisplayWindow::InvalidateWindow, this)));
 	m_connections.push_back(m_config->displayWindowVertical.addObserver(
 		std::bind(&DisplayWindow::InvalidateWindow, this)));
+	m_connections.push_back(m_darkModeManager->AddDarkModeStatusChangedObserver(
+		[this](bool)
+		{
+			InvalidateWindow();
+		}));
 
 	FAIL_FAST_IF_FAILED(SHGetImageList(SHIL_EXTRALARGE, IID_PPV_ARGS(&m_systemImageList)));
 	FAIL_FAST_IF_FAILED(m_systemImageList->GetIconSize(&m_folderIconWidth, &m_folderIconHeight));
@@ -323,6 +330,19 @@ void DisplayWindow::Draw(HDC hdc, RECT *rc, RECT *updateRect)
 	DeleteDC(hdcMem);
 }
 
+DisplayWindow::Colors DisplayWindow::GetColors() const
+{
+	// The light theme keeps the blue gradient. Dark theme uses the same dark surfaces as the rest
+	// of the window, with white text.
+	if (m_darkModeManager->IsDarkModeEnabled())
+	{
+		return { RGB(48, 48, 48), RGB(24, 24, 24), RGB(255, 255, 255) };
+	}
+
+	return { m_config->displayWindowCentreColor.get(), m_config->displayWindowSurroundColor.get(),
+		m_config->displayWindowTextColor.get() };
+}
+
 void DisplayWindow::DrawBackground(HDC hdcMem, RECT *rc)
 {
 	Gdiplus::Graphics graphics(hdcMem);
@@ -334,12 +354,14 @@ void DisplayWindow::DrawBackground(HDC hdcMem, RECT *rc)
 	Gdiplus::PathGradientBrush pgb(&path);
 	pgb.SetCenterPoint(Gdiplus::Point(0, 0));
 
+	auto colors = GetColors();
+
 	Gdiplus::Color centreColor;
-	centreColor.SetFromCOLORREF(m_config->displayWindowCentreColor.get());
+	centreColor.SetFromCOLORREF(colors.centre);
 	pgb.SetCenterColor(centreColor);
 
 	Gdiplus::Color surroundColor;
-	surroundColor.SetFromCOLORREF(m_config->displayWindowSurroundColor.get());
+	surroundColor.SetFromCOLORREF(colors.surround);
 	INT count = 1;
 	pgb.SetSurroundColors(&surroundColor, &count);
 	graphics.FillRectangle(&pgb, displayRect);
@@ -538,7 +560,7 @@ void DisplayWindow::PaintText(HDC hdc, unsigned int x)
 	HGDIOBJ hOriginalObject = SelectObject(hdc, m_font.get());
 
 	SetBkMode(hdc, TRANSPARENT);
-	SetTextColor(hdc, m_config->displayWindowTextColor.get());
+	SetTextColor(hdc, GetColors().text);
 
 	GetClientRect(m_hwnd, &rcClient);
 	xCurrent = x;

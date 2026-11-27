@@ -26,6 +26,10 @@ HRESULT CreateDataObjectForShellTransfer(const std::vector<PidlAbsolute> &items,
 	IDataObject **dataObjectOut);
 HRESULT CreateDataObjectForShellTransfer(const std::vector<PCIDLIST_ABSOLUTE> &items,
 	IDataObject **dataObjectOut);
+
+// A self-contained CF_HDROP object. This is the clipboard/drag format used by Explorer++ 1.4.0 and
+// does not go through the shell data object handler.
+HRESULT CreateHDropDataObject(const std::vector<std::wstring> &paths, IDataObject **dataObjectOut);
 HRESULT GetTextFromDataObject(IDataObject *dataObject, std::wstring &outputText);
 HRESULT SetTextOnDataObject(IDataObject *dataObject, const std::wstring &text);
 HRESULT SetBlobData(IDataObject *dataObject, CLIPFORMAT format, const void *data, size_t size);

@@ -33,6 +33,7 @@
 class AcceleratorManager;
 class AppServices;
 class BrowserWindow;
+class DarkModeManager;
 struct Config;
 class IconFetcher;
 class ResourceLoader;
@@ -98,6 +99,15 @@ private:
 	void DrawThumbnail(HDC hdcMem);
 	void OnSetThumbnailFile(WPARAM wParam, LPARAM lParam);
 
+	struct Colors
+	{
+		COLORREF centre;
+		COLORREF surround;
+		COLORREF text;
+	};
+
+	Colors GetColors() const;
+
 	void Draw(HDC hdc, RECT *rc, RECT *updateRect);
 	void DrawBackground(HDC hdcMem, RECT *rc);
 
@@ -110,6 +120,7 @@ private:
 	const HWND m_hwnd;
 	const Mode m_mode;
 	BrowserWindow *const m_browser;
+	DarkModeManager *const m_darkModeManager;
 	IconFetcher *const m_iconFetcher;
 	Config *const m_config;
 	const AcceleratorManager *const m_acceleratorManager;

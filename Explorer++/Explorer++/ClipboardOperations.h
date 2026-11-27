@@ -73,6 +73,7 @@ concurrencpp::null_result PasteCustomData(ClipboardStore *clipboardStore, PidlAb
 //
 // These functions allow for the second type of paste operation to be performed.
 PastedItems PasteHardLinks(ClipboardStore *clipboardStore, PCIDLIST_ABSOLUTE destination);
+PastedItems PasteShortcuts(ClipboardStore *clipboardStore, PCIDLIST_ABSOLUTE destination);
 PastedItems PasteSymLinks(ClipboardStore *clipboardStore, PCIDLIST_ABSOLUTE destination);
 
 // This is intended to be used by an elevated process (to attempt symlink creation based on the

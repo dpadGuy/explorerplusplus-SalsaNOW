@@ -29,6 +29,14 @@ bool CanShellPasteClipboardDataInDirectory(ClipboardStore *clipboardStore, PCIDL
 bool CanPasteInDirectory(ClipboardStore *clipboardStore, PCIDLIST_ABSOLUTE pidl,
 	PasteType pasteType)
 {
+	// File paste into a filesystem folder is performed with SHFileOperation. That does not depend
+	// on the shell drop target, which restricted sessions (including GeForce Now) block by policy.
+	if ((pasteType == PasteType::Normal || pasteType == PasteType::Shortcut) && IsFilesystemFolder(pidl)
+		&& clipboardStore->IsDataAvailable(CF_HDROP))
+	{
+		return true;
+	}
+
 	return CanShellPasteClipboardDataInDirectory(clipboardStore, pidl, pasteType)
 		|| CustomDropHelper::CanPasteInDirectory(clipboardStore, pidl, pasteType);
 }

@@ -5,6 +5,7 @@
 #include "stdafx.h"
 #include "FileOperations.h"
 #include "ClipboardStore.h"
+#include "DataObjectImpl.h"
 #include "DragDropHelper.h"
 #include "DriveInfo.h"
 #include "Helper.h"
@@ -18,54 +19,33 @@
 
 BOOL GetFileClusterSize(const std::wstring &strFilename, PLARGE_INTEGER lpRealFileSize);
 
+namespace
+{
+
+std::vector<std::wstring> GetFilesystemPaths(const std::vector<PCIDLIST_ABSOLUTE> &pidls);
+
+}
+
 HRESULT FileOperations::RenameFile(IShellItem *item, const std::wstring &newName)
 {
-	wil::com_ptr_nothrow<IFileOperation> fo;
-	HRESULT hr = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&fo));
+	wil::unique_cotaskmem_string path;
+	RETURN_IF_FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path));
 
-	if (FAILED(hr))
-	{
-		return hr;
-	}
-
-	hr = fo->SetOperationFlags(FOF_ALLOWUNDO | FOF_SILENT);
-
-	if (FAILED(hr))
-	{
-		return hr;
-	}
-
-	hr = fo->RenameItem(item, newName.c_str(), nullptr);
-
-	if (FAILED(hr))
-	{
-		return hr;
-	}
-
-	hr = fo->PerformOperations();
-
-	return hr;
+	return RunShellFileOperation(nullptr, FO_RENAME, { path.get() }, &newName,
+		FOF_ALLOWUNDO | FOF_SILENT | FOF_NOCONFIRMATION);
 }
 
 HRESULT FileOperations::DeleteFiles(HWND hwnd, const std::vector<PCIDLIST_ABSOLUTE> &pidls,
 	bool permanent, bool silent)
 {
-	wil::com_ptr_nothrow<IFileOperation> fo;
-	HRESULT hr = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&fo));
+	auto paths = GetFilesystemPaths(pidls);
 
-	if (FAILED(hr))
+	if (paths.empty())
 	{
-		return hr;
+		return E_FAIL;
 	}
 
-	hr = fo->SetOwnerWindow(hwnd);
-
-	if (FAILED(hr))
-	{
-		return hr;
-	}
-
-	DWORD flags = 0;
+	FILEOP_FLAGS flags = 0;
 
 	if (!permanent)
 	{
@@ -76,48 +56,8 @@ HRESULT FileOperations::DeleteFiles(HWND hwnd, const std::vector<PCIDLIST_ABSOLU
 	{
 		flags |= FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI;
 	}
-	else
-	{
-		flags |= FOF_WANTNUKEWARNING;
-	}
 
-	if (flags != 0)
-	{
-		hr = fo->SetOperationFlags(flags);
-
-		if (FAILED(hr))
-		{
-			return hr;
-		}
-	}
-
-	wil::com_ptr_nothrow<IShellItemArray> shellItemArray;
-	hr = SHCreateShellItemArrayFromIDLists(static_cast<UINT>(pidls.size()), &pidls[0],
-		&shellItemArray);
-
-	if (FAILED(hr))
-	{
-		return hr;
-	}
-
-	wil::com_ptr_nothrow<IUnknown> unknown;
-	hr = shellItemArray->QueryInterface(IID_IUnknown, reinterpret_cast<void **>(&unknown));
-
-	if (FAILED(hr))
-	{
-		return hr;
-	}
-
-	hr = fo->DeleteItems(unknown.get());
-
-	if (FAILED(hr))
-	{
-		return hr;
-	}
-
-	hr = fo->PerformOperations();
-
-	return hr;
+	return RunShellFileOperation(hwnd, FO_DELETE, paths, nullptr, flags);
 }
 
 HRESULT FileOperations::CopyFilesToFolder(HWND hOwner, const std::wstring &strTitle,
@@ -147,62 +87,19 @@ HRESULT FileOperations::CopyFilesToFolder(HWND hOwner, const std::wstring &strTi
 HRESULT FileOperations::CopyFiles(HWND hwnd, IShellItem *destinationFolder,
 	std::vector<PCIDLIST_ABSOLUTE> &pidls, TransferAction action)
 {
-	wil::com_ptr_nothrow<IFileOperation> fo;
-	HRESULT hr = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&fo));
+	wil::unique_cotaskmem_string destinationPath;
+	RETURN_IF_FAILED(destinationFolder->GetDisplayName(SIGDN_FILESYSPATH, &destinationPath));
 
-	if (FAILED(hr))
+	auto paths = GetFilesystemPaths(pidls);
+
+	if (paths.empty())
 	{
-		return hr;
+		return E_FAIL;
 	}
 
-	hr = fo->SetOwnerWindow(hwnd);
-
-	if (FAILED(hr))
-	{
-		return hr;
-	}
-
-	hr = fo->SetOperationFlags(FOF_ALLOWUNDO);
-
-	if (FAILED(hr))
-	{
-		return hr;
-	}
-
-	wil::com_ptr_nothrow<IShellItemArray> shellItemArray;
-	hr = SHCreateShellItemArrayFromIDLists(static_cast<UINT>(pidls.size()), &pidls[0],
-		&shellItemArray);
-
-	if (FAILED(hr))
-	{
-		return hr;
-	}
-
-	wil::com_ptr_nothrow<IUnknown> unknown;
-	hr = shellItemArray->QueryInterface(IID_IUnknown, reinterpret_cast<void **>(&unknown));
-
-	if (FAILED(hr))
-	{
-		return hr;
-	}
-
-	if (action == TransferAction::Move)
-	{
-		hr = fo->MoveItems(unknown.get(), destinationFolder);
-	}
-	else
-	{
-		hr = fo->CopyItems(unknown.get(), destinationFolder);
-	}
-
-	if (FAILED(hr))
-	{
-		return hr;
-	}
-
-	hr = fo->PerformOperations();
-
-	return hr;
+	std::wstring destination(destinationPath.get());
+	return RunShellFileOperation(hwnd, action == TransferAction::Move ? FO_MOVE : FO_COPY, paths,
+		&destination, FOF_ALLOWUNDO);
 }
 
 TCHAR *FileOperations::BuildFilenameList(const std::list<std::wstring> &FilenameList)
@@ -228,37 +125,56 @@ TCHAR *FileOperations::BuildFilenameList(const std::list<std::wstring> &Filename
 	return pszFilenames;
 }
 
-// Creates a new folder. Note that IFileOperation will take care of
-// renaming the folder if one with that name already exists.
+// Creates a new folder. A numeric suffix is added when that name already exists, which is what
+// IFileOperation used to do.
 HRESULT FileOperations::CreateNewFolder(IShellItem *destinationFolder,
 	const std::wstring &newFolderName, IFileOperationProgressSink *progressSink)
 {
-	wil::com_ptr_nothrow<IFileOperation> fo;
-	HRESULT hr = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&fo));
+	wil::unique_cotaskmem_string destinationPath;
+	RETURN_IF_FAILED(destinationFolder->GetDisplayName(SIGDN_FILESYSPATH, &destinationPath));
 
-	if (FAILED(hr))
+	std::filesystem::path parent(destinationPath.get());
+	std::filesystem::path folderPath = parent / newFolderName;
+
+	if (std::filesystem::exists(folderPath))
 	{
-		return hr;
+		bool foundName = false;
+
+		for (int suffix = 2; suffix < 10000; suffix++)
+		{
+			folderPath = parent / (newFolderName + L" (" + std::to_wstring(suffix) + L")");
+
+			if (!std::filesystem::exists(folderPath))
+			{
+				foundName = true;
+				break;
+			}
+		}
+
+		if (!foundName)
+		{
+			return E_FAIL;
+		}
 	}
 
-	hr = fo->SetOperationFlags(FOF_ALLOWUNDO | FOF_SILENT);
-
-	if (FAILED(hr))
+	if (!CreateDirectory(folderPath.c_str(), nullptr))
 	{
-		return hr;
+		return HRESULT_FROM_WIN32(GetLastError());
 	}
 
-	hr = fo->NewItem(destinationFolder, FILE_ATTRIBUTE_DIRECTORY, newFolderName.c_str(), nullptr,
-		progressSink);
-
-	if (FAILED(hr))
+	if (progressSink != nullptr)
 	{
-		return hr;
+		wil::com_ptr_nothrow<IShellItem> newItem;
+		HRESULT hr = SHCreateItemFromParsingName(folderPath.c_str(), nullptr, IID_PPV_ARGS(&newItem));
+
+		if (SUCCEEDED(hr))
+		{
+			progressSink->PostNewItem(0, destinationFolder, folderPath.filename().c_str(), nullptr,
+				FILE_ATTRIBUTE_DIRECTORY, S_OK, newItem.get());
+		}
 	}
 
-	hr = fo->PerformOperations();
-
-	return hr;
+	return S_OK;
 }
 
 BOOL FileOperations::SaveDirectoryListing(const std::wstring &strDirectory,
@@ -402,16 +318,146 @@ HRESULT CutFiles(ClipboardStore *clipboardStore, const std::vector<PidlAbsolute>
 	return CopyFilesToClipboard(clipboardStore, items, ClipboardAction::Cut, dataObjectOut);
 }
 
+namespace
+{
+
+// Version 1.4.0 placed a plain CF_HDROP list on the clipboard. The shell data object used by later
+// versions is created through a handler that restricted sessions (including GeForce Now) block by
+// policy, which makes copy fail before a paste can start.
+wil::com_ptr_nothrow<IDataObject> CreateFilesystemClipboardDataObject(
+	const std::vector<std::wstring> &paths, DWORD effect)
+{
+	wil::com_ptr_nothrow<IDataObject> dataObject;
+	HRESULT hr = CreateHDropDataObject(paths, &dataObject);
+
+	if (FAILED(hr))
+	{
+		return nullptr;
+	}
+
+	hr = SetPreferredDropEffect(dataObject.get(), effect);
+
+	if (FAILED(hr))
+	{
+		return nullptr;
+	}
+
+	return dataObject;
+}
+
+std::vector<std::wstring> GetFilesystemPaths(const std::vector<PCIDLIST_ABSOLUTE> &pidls)
+{
+	std::vector<std::wstring> paths;
+
+	for (const auto &pidl : pidls)
+	{
+		wil::unique_cotaskmem_string path;
+		HRESULT hr = SHGetNameFromIDList(pidl, SIGDN_FILESYSPATH, &path);
+
+		if (SUCCEEDED(hr))
+		{
+			paths.emplace_back(path.get());
+		}
+	}
+
+	return paths;
+}
+
+}
+
+// Version 1.4.0 copied, moved, and deleted files with SHFileOperation. Later versions switched
+// these actions to IFileOperation, which restricted sessions (including GeForce Now) block.
+HRESULT FileOperations::RunShellFileOperation(HWND owner, UINT operation,
+	const std::vector<std::wstring> &sources, const std::wstring *destination, FILEOP_FLAGS flags)
+{
+	if (sources.empty())
+	{
+		return E_INVALIDARG;
+	}
+
+	std::list<std::wstring> sourceList(sources.begin(), sources.end());
+	std::unique_ptr<TCHAR, decltype(&free)> sourceBuffer(BuildFilenameList(sourceList), &free);
+
+	if (!sourceBuffer)
+	{
+		return E_OUTOFMEMORY;
+	}
+
+	std::vector<wchar_t> destinationBuffer;
+
+	if (destination != nullptr)
+	{
+		destinationBuffer.assign(destination->begin(), destination->end());
+		destinationBuffer.push_back(L'\0');
+		destinationBuffer.push_back(L'\0');
+	}
+
+	SHFILEOPSTRUCT fileOp = {};
+	fileOp.hwnd = owner;
+	fileOp.wFunc = operation;
+	fileOp.pFrom = sourceBuffer.get();
+	fileOp.pTo = destinationBuffer.empty() ? nullptr : destinationBuffer.data();
+	fileOp.fFlags = flags;
+
+	int result = SHFileOperation(&fileOp);
+
+	if (fileOp.hNameMappings != nullptr)
+	{
+		SHFreeNameMappings(fileOp.hNameMappings);
+	}
+
+	if (fileOp.fAnyOperationsAborted)
+	{
+		return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+	}
+
+	if (result != 0)
+	{
+		return E_FAIL;
+	}
+
+	return S_OK;
+}
+
 HRESULT CopyFilesToClipboard(ClipboardStore *clipboardStore, const std::vector<PidlAbsolute> &items,
 	ClipboardAction action, IDataObject **dataObjectOut)
 {
-	wil::com_ptr_nothrow<IDataObject> dataObject;
-	RETURN_IF_FAILED(CreateDataObjectForShellTransfer(items, &dataObject));
+	std::vector<std::wstring> filesystemPaths;
+	bool allItemsAreFilesystem = true;
+
+	for (const auto &item : items)
+	{
+		wil::unique_cotaskmem_string path;
+		HRESULT hr = SHGetNameFromIDList(item.Raw(), SIGDN_FILESYSPATH, &path);
+
+		if (FAILED(hr))
+		{
+			allItemsAreFilesystem = false;
+			break;
+		}
+
+		filesystemPaths.emplace_back(path.get());
+	}
 
 	DWORD effect =
 		action == ClipboardAction::Cut ? DROPEFFECT_MOVE : (DROPEFFECT_COPY | DROPEFFECT_LINK);
 
-	RETURN_IF_FAILED(SetPreferredDropEffect(dataObject.get(), effect));
+	wil::com_ptr_nothrow<IDataObject> dataObject;
+
+	if (allItemsAreFilesystem)
+	{
+		dataObject = CreateFilesystemClipboardDataObject(filesystemPaths, effect);
+
+		if (!dataObject)
+		{
+			return E_FAIL;
+		}
+	}
+	else
+	{
+		RETURN_IF_FAILED(CreateDataObjectForShellTransfer(items, &dataObject));
+		RETURN_IF_FAILED(SetPreferredDropEffect(dataObject.get(), effect));
+	}
 
 	if (!clipboardStore->SetDataObject(dataObject.get()))
 	{
