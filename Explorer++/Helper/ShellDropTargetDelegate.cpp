@@ -30,6 +30,213 @@ bool IsFilesystemPidl(PCIDLIST_ABSOLUTE pidl)
 	return WI_IsFlagSet(attributes, SFGAO_FILESYSTEM);
 }
 
+bool HasVirtualFileDescriptor(IDataObject *dataObject)
+{
+	auto descriptorFormat =
+		static_cast<CLIPFORMAT>(RegisterClipboardFormat(CFSTR_FILEDESCRIPTORW));
+	FORMATETC wideDescriptor = { descriptorFormat, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+
+	if (dataObject->QueryGetData(&wideDescriptor) == S_OK)
+	{
+		return true;
+	}
+
+	descriptorFormat = static_cast<CLIPFORMAT>(RegisterClipboardFormat(CFSTR_FILEDESCRIPTORA));
+	FORMATETC ansiDescriptor = { descriptorFormat, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+	return dataObject->QueryGetData(&ansiDescriptor) == S_OK;
+}
+
+bool IsSafeArchiveRelativePath(const std::wstring &relativeName)
+{
+	if (relativeName.empty() || relativeName.find(L':') != std::wstring::npos)
+	{
+		return false;
+	}
+
+	if (relativeName.front() == L'\\' || relativeName.front() == L'/')
+	{
+		return false;
+	}
+
+	std::filesystem::path relative(relativeName);
+
+	for (const auto &part : relative)
+	{
+		if (part == L".." || part.empty())
+		{
+			return false;
+		}
+	}
+
+	return true;
+}
+
+bool CreateParentDirectories(const std::filesystem::path &filePath)
+{
+	std::error_code error;
+	std::filesystem::create_directories(filePath.parent_path(), error);
+	return !error;
+}
+
+bool WriteStreamToFile(IStream *stream, const std::filesystem::path &filePath)
+{
+	if (!CreateParentDirectories(filePath))
+	{
+		return false;
+	}
+
+	HANDLE file = CreateFile(filePath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+		FILE_ATTRIBUTE_NORMAL, nullptr);
+
+	if (file == INVALID_HANDLE_VALUE)
+	{
+		return false;
+	}
+
+	std::vector<BYTE> buffer(64 * 1024);
+	bool succeeded = true;
+
+	for (;;)
+	{
+		ULONG bytesRead = 0;
+		HRESULT hr = stream->Read(buffer.data(), static_cast<ULONG>(buffer.size()), &bytesRead);
+
+		if (bytesRead > 0)
+		{
+			DWORD bytesWritten = 0;
+
+			if (!WriteFile(file, buffer.data(), bytesRead, &bytesWritten, nullptr)
+				|| bytesWritten != bytesRead)
+			{
+				succeeded = false;
+				break;
+			}
+		}
+
+		if (FAILED(hr) || bytesRead == 0 || hr == S_FALSE)
+		{
+			if (FAILED(hr))
+			{
+				succeeded = false;
+			}
+
+			break;
+		}
+	}
+
+	CloseHandle(file);
+	return succeeded;
+}
+
+bool ExtractFileContents(IDataObject *dataObject, LONG index, const std::filesystem::path &filePath)
+{
+	auto contentsFormat = static_cast<CLIPFORMAT>(RegisterClipboardFormat(CFSTR_FILECONTENTS));
+	FORMATETC streamFormat = { contentsFormat, nullptr, DVASPECT_CONTENT, index, TYMED_ISTREAM };
+	wil::unique_stg_medium storage;
+
+	if (SUCCEEDED(dataObject->GetData(&streamFormat, &storage)) && storage.tymed == TYMED_ISTREAM
+		&& storage.pstm != nullptr)
+	{
+		return WriteStreamToFile(storage.pstm, filePath);
+	}
+
+	FORMATETC globalFormat = { contentsFormat, nullptr, DVASPECT_CONTENT, index, TYMED_HGLOBAL };
+	storage.reset();
+
+	if (FAILED(dataObject->GetData(&globalFormat, &storage)) || storage.hGlobal == nullptr)
+	{
+		return false;
+	}
+
+	wil::unique_hglobal_locked memory(storage.hGlobal);
+
+	if (!memory)
+	{
+		return false;
+	}
+
+	if (!CreateParentDirectories(filePath))
+	{
+		return false;
+	}
+
+	HANDLE file = CreateFile(filePath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+		FILE_ATTRIBUTE_NORMAL, nullptr);
+
+	if (file == INVALID_HANDLE_VALUE)
+	{
+		return false;
+	}
+
+	auto size = static_cast<DWORD>(GlobalSize(storage.hGlobal));
+	DWORD bytesWritten = 0;
+	BOOL written = WriteFile(file, memory.get(), size, &bytesWritten, nullptr);
+	CloseHandle(file);
+	return written && bytesWritten == size;
+}
+
+bool ExtractVirtualFiles(IDataObject *dataObject, const std::wstring &destinationDirectory)
+{
+	auto descriptorFormat =
+		static_cast<CLIPFORMAT>(RegisterClipboardFormat(CFSTR_FILEDESCRIPTORW));
+	FORMATETC descriptor = { descriptorFormat, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+	wil::unique_stg_medium storage;
+	HRESULT hr = dataObject->GetData(&descriptor, &storage);
+
+	if (FAILED(hr))
+	{
+		return false;
+	}
+
+	wil::unique_hglobal_locked memory(storage.hGlobal);
+	auto *group = static_cast<FILEGROUPDESCRIPTORW *>(memory.get());
+
+	if (group == nullptr || group->cItems == 0)
+	{
+		return false;
+	}
+
+	std::filesystem::path root(destinationDirectory);
+	bool extractedAny = false;
+
+	for (UINT index = 0; index < group->cItems; index++)
+	{
+		const FILEDESCRIPTORW &file = group->fgd[index];
+		std::wstring relativeName = file.cFileName;
+
+		while (!relativeName.empty()
+			&& (relativeName.back() == L'\\' || relativeName.back() == L'/'))
+		{
+			relativeName.pop_back();
+		}
+
+		if (!IsSafeArchiveRelativePath(relativeName))
+		{
+			continue;
+		}
+
+		std::filesystem::path relative(relativeName);
+		std::filesystem::path target = root / relative;
+		bool isDirectory = WI_IsFlagSet(file.dwFlags, FD_ATTRIBUTES)
+			&& WI_IsFlagSet(file.dwFileAttributes, FILE_ATTRIBUTE_DIRECTORY);
+
+		if (isDirectory)
+		{
+			std::error_code error;
+			std::filesystem::create_directories(target, error);
+			extractedAny = extractedAny || !error;
+			continue;
+		}
+
+		if (ExtractFileContents(dataObject, static_cast<LONG>(index), target))
+		{
+			extractedAny = true;
+		}
+	}
+
+	return extractedAny;
+}
+
 std::optional<std::vector<std::wstring>> ReadHDropPaths(IDataObject *dataObject)
 {
 	FORMATETC format = { CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
@@ -41,6 +248,111 @@ std::optional<std::vector<std::wstring>> ReadHDropPaths(IDataObject *dataObject)
 	}
 
 	return ReadHDropDataFromGlobal(storage.hGlobal);
+}
+
+std::wstring TrimTrailingSeparators(std::wstring path)
+{
+	while (path.size() > 3 && (path.back() == L'\\' || path.back() == L'/'))
+	{
+		path.pop_back();
+	}
+
+	return path;
+}
+
+// 7-Zip names its drag temp directory "7zE" plus eight hex digits.
+bool Is7ZipTempDirectoryName(const std::wstring &name)
+{
+	if (name.size() != 11 || name.compare(0, 3, L"7zE") != 0)
+	{
+		return false;
+	}
+
+	for (size_t index = 3; index < name.size(); index++)
+	{
+		wchar_t character = name[index];
+		bool hexDigit = (character >= L'0' && character <= L'9')
+			|| (character >= L'A' && character <= L'F')
+			|| (character >= L'a' && character <= L'f');
+
+		if (!hexDigit)
+		{
+			return false;
+		}
+	}
+
+	return true;
+}
+
+std::optional<std::wstring> GetTempDirectory()
+{
+	wchar_t buffer[MAX_PATH + 1];
+	DWORD length = GetTempPath(std::size(buffer), buffer);
+
+	if (length == 0 || length >= std::size(buffer))
+	{
+		return std::nullopt;
+	}
+
+	return TrimTrailingSeparators(std::wstring(buffer, length));
+}
+
+// While the mouse button is down, 7-Zip's CF_HDROP contains only its empty temp directory.
+// After the button is released it extracts, then returns the archive item paths. A drop that
+// still receives the temp directory itself must copy the extracted children, never the temp
+// folder (that is the empty "7zE…" folder left in the destination).
+std::vector<std::wstring> Replace7ZipTempRoots(const std::vector<std::wstring> &paths)
+{
+	auto tempDirectory = GetTempDirectory();
+
+	if (!tempDirectory)
+	{
+		return paths;
+	}
+
+	std::vector<std::wstring> resolved;
+
+	for (const auto &source : paths)
+	{
+		std::wstring path = TrimTrailingSeparators(source);
+		std::filesystem::path filePath(path);
+		bool isTempRoot = Is7ZipTempDirectoryName(filePath.filename().wstring())
+			&& lstrcmpi(filePath.parent_path().c_str(), tempDirectory->c_str()) == 0;
+
+		if (!isTempRoot)
+		{
+			resolved.push_back(path);
+			continue;
+		}
+
+		std::error_code error;
+
+		for (const auto &child : std::filesystem::directory_iterator(filePath, error))
+		{
+			resolved.push_back(child.path().wstring());
+		}
+	}
+
+	return resolved;
+}
+
+std::vector<std::wstring> GetPathsForDrop(IDataObject *dataObject,
+	const std::optional<std::vector<std::wstring>> &pathsFromDragEnter)
+{
+	std::vector<std::wstring> paths;
+
+	// Drop() runs after 7-Zip has switched from the temp-directory list to the extracted names
+	// and performed the extract inside this GetData call.
+	if (auto freshPaths = ReadHDropPaths(dataObject); freshPaths && !freshPaths->empty())
+	{
+		paths = std::move(*freshPaths);
+	}
+	else if (pathsFromDragEnter)
+	{
+		paths = *pathsFromDragEnter;
+	}
+
+	return Replace7ZipTempRoots(paths);
 }
 
 // Same rules as Explorer++ 1.4.0: Ctrl copies, Shift moves, Ctrl+Shift or Alt creates a shortcut,
@@ -201,14 +513,20 @@ DWORD ShellDropTargetDelegate<DropTargetItemIdentifierType>::DragEnter(IDataObje
 
 	m_currentDropObject = dataObject;
 
-	auto paths = ReadHDropPaths(dataObject);
-	if (paths && !paths->empty())
+	// Archive tools that provide file descriptors are extracted on drop. 7-Zip does not: its
+	// CF_HDROP is only the empty temp directory until the mouse button is released, so that list
+	// is read again inside Drop().
+	m_virtualFileDrop = HasVirtualFileDescriptor(dataObject);
+	m_draggedFilesystemPaths.reset();
+
+	if (!m_virtualFileDrop)
 	{
-		m_draggedFilesystemPaths = std::move(*paths);
-	}
-	else
-	{
-		m_draggedFilesystemPaths.reset();
+		auto paths = ReadHDropPaths(dataObject);
+
+		if (paths && !paths->empty())
+		{
+			m_draggedFilesystemPaths = std::move(*paths);
+		}
 	}
 
 	return OnDragInWindow(dataObject, keyState, pt, effect);
@@ -275,6 +593,18 @@ DWORD ShellDropTargetDelegate<DropTargetItemIdentifierType>::GetDropEffect(
 	}
 
 	auto targetPidl = GetPidlForTargetItem(targetItem);
+
+	if (m_virtualFileDrop && targetPidl && IsFilesystemPidl(targetPidl.get()))
+	{
+		m_previousTargetInfo = { targetItem, nullptr, false };
+
+		if (WI_IsFlagSet(allowedEffects, DROPEFFECT_COPY))
+		{
+			return DROPEFFECT_COPY;
+		}
+
+		return DROPEFFECT_NONE;
+	}
 
 	if (m_draggedFilesystemPaths && targetPidl && IsFilesystemPidl(targetPidl.get()))
 	{
@@ -379,6 +709,24 @@ DWORD ShellDropTargetDelegate<DropTargetItemIdentifierType>::PerformDrop(
 {
 	auto targetPidl = GetPidlForTargetItem(targetItem);
 
+	if (m_virtualFileDrop && targetPidl && IsFilesystemPidl(targetPidl.get()))
+	{
+		wil::unique_cotaskmem_string destinationPath;
+		HRESULT hr = SHGetNameFromIDList(targetPidl.get(), SIGDN_FILESYSPATH, &destinationPath);
+
+		if (FAILED(hr))
+		{
+			return DROPEFFECT_NONE;
+		}
+
+		if (!ExtractVirtualFiles(dataObject, destinationPath.get()))
+		{
+			return DROPEFFECT_NONE;
+		}
+
+		return DROPEFFECT_COPY;
+	}
+
 	if (m_draggedFilesystemPaths && targetPidl && IsFilesystemPidl(targetPidl.get()))
 	{
 		if (m_dropType == DropType::LeftClick && IsTargetSourceOfDrop(targetItem)
@@ -396,9 +744,15 @@ DWORD ShellDropTargetDelegate<DropTargetItemIdentifierType>::PerformDrop(
 			return DROPEFFECT_NONE;
 		}
 
+		std::vector<std::wstring> paths = GetPathsForDrop(dataObject, m_draggedFilesystemPaths);
+
+		if (paths.empty())
+		{
+			return DROPEFFECT_NONE;
+		}
+
 		std::wstring destination(destinationPath.get());
-		bool sameDrive =
-			SourcesAndDestinationAreOnSameDrive(*m_draggedFilesystemPaths, destination);
+		bool sameDrive = SourcesAndDestinationAreOnSameDrive(paths, destination);
 		DWORD targetEffect = m_dropType == DropType::RightClick
 			? ShowRightClickDropMenu(pt)
 			: DetermineDragEffect(keyState, allowedEffects, sameDrive);
@@ -410,21 +764,20 @@ DWORD ShellDropTargetDelegate<DropTargetItemIdentifierType>::PerformDrop(
 
 		if (targetEffect == DROPEFFECT_LINK)
 		{
-			CreateShortcuts(*m_draggedFilesystemPaths, destination);
+			CreateShortcuts(paths, destination);
 			return DROPEFFECT_LINK;
 		}
 
 		FILEOP_FLAGS flags = FOF_ALLOWUNDO;
 
-		if (ShouldRenameOnCollision(*m_draggedFilesystemPaths, destination))
+		if (ShouldRenameOnCollision(paths, destination))
 		{
 			flags |= FOF_RENAMEONCOLLISION;
 		}
 
 		HWND owner = WindowFromPoint(pt);
 		hr = FileOperations::RunShellFileOperation(owner,
-			targetEffect == DROPEFFECT_MOVE ? FO_MOVE : FO_COPY, *m_draggedFilesystemPaths,
-			&destination, flags);
+			targetEffect == DROPEFFECT_MOVE ? FO_MOVE : FO_COPY, paths, &destination, flags);
 
 		return SUCCEEDED(hr) ? targetEffect : DROPEFFECT_NONE;
 	}
@@ -486,6 +839,7 @@ void ShellDropTargetDelegate<DropTargetItemIdentifierType>::ResetDropState()
 	m_previousKeyState = 0;
 	m_previousTargetInfo.reset();
 	m_draggedFilesystemPaths.reset();
+	m_virtualFileDrop = false;
 }
 
 template class ShellDropTargetDelegate<int>;

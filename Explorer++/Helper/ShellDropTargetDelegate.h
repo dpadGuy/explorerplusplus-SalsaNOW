@@ -66,4 +66,5 @@ private:
 	DWORD m_previousKeyState;
 	std::optional<DropTargetInfo> m_previousTargetInfo;
 	std::optional<std::vector<std::wstring>> m_draggedFilesystemPaths;
+	bool m_virtualFileDrop = false;
 };
